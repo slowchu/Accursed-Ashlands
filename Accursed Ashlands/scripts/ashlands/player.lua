@@ -1,115 +1,212 @@
 local core = require('openmw.core')
-local storage = require('openmw.storage')
+local self = require('openmw.self')
 local types = require('openmw.types')
-local ui = require('openmw.ui')
+local storage = require('openmw.storage')
 
-local CURSE_SECTION = storage.playerSection('AccursedAshlandsCurse')
+-- Player script:
+-- - decides WHEN an incident triggers
+-- - shows the player-facing message
+-- - asks the global script to perform world/inventory/crime actions
 
-local AMULET_RECORD_ID = 'aa_cursed_amulet'
+local SECTION = storage.playerSection('AccursedAshlandsCurse')
 
-local INCIDENT_BASE_INTERVAL = 80
-local INCIDENT_INTERVAL_VARIANCE = 50
+-- NOTE: GameObject.recordId is always lowercase. Keep this lowercase.
+local AMULET_RECORD_ID = 'aa_accursed_amulet'
 
-local CURSE_THRESHOLDS_HOURS = {
-    0,
-    1.5,
-    5,
-    12,
-    24,
-}
+-- Stage thresholds for the amulet "honeymoon -> curse" ramp.
+-- Stage 0: not wearing / no curse influence.
+-- Stage 1: honeymoon (good incidents only)
+-- Stage 2: curse starts (more bad incidents)
+-- Stage 3: curse severe (even more bad incidents)
+local STAGE_HOURS = { 0, 1.5, 6.0, 24.0 }
 
-local INCIDENTS = {
-    good = {
-        { id = 'G01', msg = 'For a moment, you feel like the universe forgot to hate you.', payload = { kind = 'stat', fatigue = 20 } },
-        { id = 'G02', msg = 'Your thoughts line up into something resembling competence.', payload = { kind = 'stat', magicka = 15 } },
-        { id = 'G03', msg = 'Your weapon seems… less broken than it was.', payload = { kind = 'repair_weapon', amount = 15 } },
-        { id = 'G04', msg = 'Something about your gear quietly improves.', payload = { kind = 'repair_armor', amount = 10 } },
-        { id = 'G05', msg = 'You feel like something terrible was about to happen. It… doesn\'t.', payload = { kind = 'delay_bad', seconds = 120 } },
-    },
-    m1 = {
-        { id = 'M1-01', msg = 'You feel like someone just quicksaved.', payload = { kind = 'message' } },
-        { id = 'M1-03', msg = 'You hear the faint sound of consequences approaching.', payload = { kind = 'message' } },
-        { id = 'M1-04', msg = 'You feel confident. This worries you.', payload = { kind = 'message' } },
-        { id = 'M1-05', msg = 'The universe points and laughs. Quietly.', payload = { kind = 'message' } },
-        { id = 'M1-06', msg = 'You trip over a very aggressive molecule.', payload = { kind = 'stat', fatigue = -15 } },
-        { id = 'M1-07', msg = 'A table wins.', payload = { kind = 'stat', health = -4 } },
-        { id = 'M1-08', msg = 'Your thoughts feel… slippery.', payload = { kind = 'stat', magicka = -15 } },
-        { id = 'M1-09', msg = 'Your legs file a complaint.', payload = { kind = 'stat', fatigue = -10 } },
-        { id = 'M1-10', msg = 'Subtlety was a nice idea.', payload = { kind = 'break_invisibility' } },
-    },
-    m2 = {
-        { id = 'M2-01', msg = 'You fumble your weapon. Classic.', payload = { kind = 'unequip', slot = 'CarriedRight' } },
-        { id = 'M2-02', msg = 'Your off-hand decides it\'s optional.', payload = { kind = 'unequip', slot = 'CarriedLeft' } },
-        { id = 'M2-06', msg = 'That sounded expensive.', payload = { kind = 'condition_chip', amount = -25 } },
-        { id = 'M2-07', msg = 'Your weapon makes a noise it shouldn\'t.', payload = { kind = 'weapon_hit', amount = -55 } },
-        { id = 'M2-08', msg = 'Your shield develops a new opinion about physics.', payload = { kind = 'shield_hit', amount = -45 } },
-        { id = 'M2-09', msg = 'Coins scatter like your dignity.', payload = { kind = 'drop_gold', amount = 15 } },
-        { id = 'M2-14', msg = 'You \"accidentally\" start reading. Now??', payload = { kind = 'accidental_read' } },
-        { id = 'M2-15', msg = 'Stealth is now a rumor.', payload = { kind = 'accidental_torch' } },
-        { id = 'M2-16', msg = 'That was not the healing potion.', payload = { kind = 'wrong_potion' } },
-        { id = 'M2-18', msg = 'That NPC suddenly remembers they don\'t like your face.', payload = { kind = 'npc_disposition', amount = -5, count = 1 } },
-    },
-    m3 = {
-        { id = 'M3-01', msg = 'You hear the sound of future repairs.', payload = { kind = 'condition_chip', amount = -100 } },
-        { id = 'M3-02', msg = 'Your weapon chooses this exact moment to give up.', payload = { kind = 'weapon_break' } },
-        { id = 'M3-03', msg = 'You somehow trespass while standing still.', payload = { kind = 'crime', crime = 'trespass' } },
-        { id = 'M3-04', msg = 'Your hands develop opinions.', payload = { kind = 'crime', crime = 'theft' } },
-        { id = 'M3-06', msg = 'You experience consequences.', payload = { kind = 'stat', health = -20, fatigue = -40 } },
-        { id = 'M3-07', msg = 'Your mind does that thing where it stops being helpful.', payload = { kind = 'stat', magicka = -50, fatigue = -15 } },
-    },
-}
-
-local state = {
-    timer = 0,
-    nextIncident = INCIDENT_BASE_INTERVAL,
-    graceUntil = 0,
-}
-
-local function currentLuck()
-    local player = core.players[1]
-    local luck = types.AttributeStats.luck(player)
-    if luck == nil then
-        return 50
-    end
-    return luck.modified
-end
-
-local function isAmuletEquipped()
-    local player = core.players[1]
-    for _, slot in pairs(types.Actor.inventorySlots(player)) do
-        local equipped = types.Actor.getEquipment(player, slot)
-        if equipped and equipped.recordId and equipped.recordId:lower() == AMULET_RECORD_ID then
-            return true
-        end
-    end
-    return false
-end
-
-local function computeStage(hours)
-    if hours < CURSE_THRESHOLDS_HOURS[2] then
-        return 1
-    elseif hours < CURSE_THRESHOLDS_HOURS[3] then
-        return 2
-    elseif hours < CURSE_THRESHOLDS_HOURS[4] then
-        return 3
-    end
-    return 4
-end
-
-local function clamp(v, lo, hi)
-    if v < lo then
-        return lo
-    end
-    if v > hi then
-        return hi
+local function getOrDefault(key, default)
+    local v = SECTION:get(key)
+    if v == nil then
+        SECTION:set(key, default)
+        return default
     end
     return v
 end
 
-local function rollInterval(luck, stage)
-    local luckFactor = clamp((70 - luck) / 60, 0.25, 1.8)
-    local stageFactor = ({ [0] = 1.2, [1] = 1.8, [2] = 1.0, [3] = 0.75, [4] = 0.55 })[stage] or 1
-    return (INCIDENT_BASE_INTERVAL + math.random() * INCIDENT_INTERVAL_VARIANCE) / (luckFactor / stageFactor)
+local function clamp(x, a, b)
+    if x < a then return a end
+    if x > b then return b end
+    return x
+end
+
+local function computeStageFromWornSeconds(wornSeconds)
+    local hours = wornSeconds / 3600.0
+    if hours < STAGE_HOURS[2] then return 1 end
+    if hours < STAGE_HOURS[3] then return 2 end
+    return 3
+end
+
+local function getLuckCurrent(player)
+    -- Prefer the "current" value (includes effects), fall back to base if needed.
+    local stat = types.Actor.stats.attributes.luck(player)
+    return stat.current or stat.base or 0
+end
+
+local function isAmuletEquipped(player)
+    local Actor = types.Actor
+    local item = Actor.getEquipment(player, Actor.EQUIPMENT_SLOT.Amulet)
+    return item ~= nil and item.recordId == AMULET_RECORD_ID
+end
+
+local function showMessage(player, msg)
+    -- Built-in UI event. (Events#ShowMessage)
+    player:sendEvent('ShowMessage', { message = msg })
+end
+
+-- ============================================================
+-- Incident cards
+-- ============================================================
+
+local INCIDENTS = {
+    -- Honeymoon / Good
+    {
+        id = 'G1-01',
+        bucket = 'good',
+        msg = 'For a moment, the world feels… aligned.',
+        payload = { kind = 'message' },
+    },
+    {
+        id = 'G1-02',
+        bucket = 'good',
+        msg = 'A merchant smiles at you. Suspiciously. But pleasantly.',
+        payload = { kind = 'message' },
+    },
+    {
+        id = 'G1-03',
+        bucket = 'good',
+        msg = 'You catch your footing at the last second. Lucky.',
+        payload = { kind = 'delay_bad', time = 900 }, -- 15 min grace
+    },
+    {
+        id = 'G1-04',
+        bucket = 'good',
+        msg = 'A second wind hits you out of nowhere.',
+        payload = { kind = 'stat', fatigue = 10 },
+    },
+
+    -- Neutral
+    {
+        id = 'N1-01',
+        bucket = 'neutral',
+        msg = 'You stumble. Nothing dramatic. Still embarrassing.',
+        payload = { kind = 'stat', fatigue = -10 },
+    },
+    {
+        id = 'N1-02',
+        bucket = 'neutral',
+        msg = 'Your journal entry smudges itself. Rude.',
+        payload = { kind = 'message' },
+    },
+    {
+        id = 'N1-03',
+        bucket = 'neutral',
+        msg = 'A coin slips away and vanishes into the dust.',
+        payload = { kind = 'drop_gold', amount = 15 },
+    },
+
+    -- Bad (Fallout 1/2 “you are cursed by reality” flavor)
+    {
+        id = 'B1-01',
+        bucket = 'bad',
+        msg = 'You stub your toe with enough conviction to make it personal.',
+        payload = { kind = 'stat', health = -8, fatigue = -15 },
+    },
+    {
+        id = 'B1-02',
+        bucket = 'bad',
+        msg = 'Your grip fails you at the worst possible moment.',
+        payload = { kind = 'unequip_weapon' },
+    },
+    {
+        id = 'B1-03',
+        bucket = 'bad',
+        msg = 'Your coinpurse tears. The ground accepts its offering.',
+        payload = { kind = 'drop_gold', amount = 30 },
+    },
+    {
+        id = 'B1-04',
+        bucket = 'bad',
+        msg = 'A bottle cracks. Whatever it was, it is not anymore.',
+        payload = { kind = 'drop_item', itemType = 'Potion', amount = 1 },
+    },
+    {
+        id = 'B1-05',
+        bucket = 'bad',
+        msg = 'Your thoughts fuzz. Magicka slips away like smoke.',
+        payload = { kind = 'stat', magicka = -12 },
+    },
+    {
+        id = 'B1-06',
+        bucket = 'bad',
+        msg = 'Something tugs at you. Your invisibility unravels.',
+        payload = { kind = 'break_invisibility' },
+    },
+    {
+        id = 'B1-07',
+        bucket = 'bad',
+        msg = 'You hear a hateful scrape. Something you wear suffers for it.',
+        payload = { kind = 'damage_equipment', condition = -20 },
+    },
+    {
+        id = 'B1-08',
+        bucket = 'bad',
+        msg = 'Your pack feels lighter. That is… not comforting.',
+        payload = { kind = 'drop_item', itemType = 'Miscellaneous', amount = 1 },
+    },
+    {
+        id = 'B1-09',
+        bucket = 'bad',
+        msg = 'A guard turns just in time to misunderstand everything.',
+        payload = { kind = 'crime', type = 'Assault' },
+    },
+    {
+        id = 'B1-10',
+        bucket = 'bad',
+        msg = 'Wrong door. Wrong time. Wrong you.',
+        payload = { kind = 'crime', type = 'Trespassing' },
+    },
+}
+
+local function pickRandom(list)
+    if #list == 0 then return nil end
+    return list[math.random(1, #list)]
+end
+
+local function filterByBucket(bucket)
+    local t = {}
+    for _, card in ipairs(INCIDENTS) do
+        if card.bucket == bucket then
+            t[#t + 1] = card
+        end
+    end
+    return t
+end
+
+local function rollIntervalSeconds(luck, stage)
+    local l = clamp(luck, 0, 100)
+    local badness = clamp((60 - l) / 60, 0, 1)
+
+    -- Base interval:
+    -- good luck -> ~15 min
+    -- terrible luck -> ~5 min
+    local base = 900 - (badness * 600)
+
+    -- Amulet stage modifies frequency
+    if stage == 1 then
+        base = base * 1.25 -- honeymoon: slower
+    elseif stage == 2 then
+        base = base * 0.85 -- curse: faster
+    elseif stage >= 3 then
+        base = base * 0.70 -- severe: much faster
+    end
+
+    return clamp(base, 120, 1800) -- 2 min .. 30 min
 end
 
 local function chooseBucket(luck, stage)
@@ -117,113 +214,154 @@ local function chooseBucket(luck, stage)
         return 'good'
     end
 
-    local severeChance = clamp((15 - luck) / 25, 0, 0.7)
-    local mediumChance = clamp((35 - luck) / 40, 0.2, 0.65)
-
-    if stage == 2 then
-        severeChance = severeChance * 0.2
-        mediumChance = mediumChance * 0.6
-    elseif stage == 3 then
-        severeChance = severeChance * 0.6
-        mediumChance = mediumChance * 0.9
-    elseif stage >= 4 then
-        severeChance = clamp(severeChance + 0.25, 0.2, 0.85)
-        mediumChance = clamp(mediumChance + 0.15, 0.25, 0.7)
+    if luck >= 70 then
+        return (math.random() < 0.15) and 'good' or 'neutral'
+    elseif luck >= 50 then
+        return (math.random() < 0.35) and 'bad' or 'neutral'
+    elseif luck >= 30 then
+        return (math.random() < 0.60) and 'bad' or 'neutral'
+    else
+        return 'bad'
     end
-
-    local roll = math.random()
-    if roll < severeChance then
-        return 'm3'
-    end
-    if roll < severeChance + mediumChance then
-        return 'm2'
-    end
-    return 'm1'
 end
 
-local function triggerIncident(card)
-    ui.showMessage(card.msg)
+local function applyLocalPayload(card, state, simTime)
+    local p = card.payload
+    if not p or not p.kind then return end
+
+    if p.kind == 'delay_bad' then
+        state.graceUntil = math.max(state.graceUntil, simTime + (p.time or 0))
+    end
+end
+
+local function triggerIncident(player, card)
+    if not card then return end
+
+    showMessage(player, card.msg)
+
+    -- Send to the global script to perform global-only actions.
     core.sendGlobalEvent('AA_BadLuck_ApplyIncident', {
-        cardId = card.id,
+        player = player,
+        id = card.id,
         payload = card.payload,
     })
 end
 
-local function pickCard(bucket)
-    local deck = INCIDENTS[bucket]
-    return deck[math.random(1, #deck)]
+-- ============================================================
+-- Persistent state
+-- ============================================================
+
+local function loadState()
+    return {
+        enabled = getOrDefault('enabled', true),
+        stage = getOrDefault('stage', 0),
+        wornSeconds = getOrDefault('wornSeconds', 0),
+        simTime = getOrDefault('simTime', 0),
+        nextRoll = getOrDefault('nextRoll', 10),
+        graceUntil = getOrDefault('graceUntil', 0),
+        journalGagChance = getOrDefault('journalGagChance', 0.12),
+    }
 end
 
-local function initStorageIfMissing()
-    if CURSE_SECTION:get('wornHours') == nil then
-        CURSE_SECTION:set('wornHours', 0)
-    end
-    if CURSE_SECTION:get('stage') == nil then
-        CURSE_SECTION:set('stage', 0)
-    end
+local function saveState(state)
+    SECTION:set('enabled', state.enabled)
+    SECTION:set('stage', state.stage)
+    SECTION:set('wornSeconds', state.wornSeconds)
+    SECTION:set('simTime', state.simTime)
+    SECTION:set('nextRoll', state.nextRoll)
+    SECTION:set('graceUntil', state.graceUntil)
+    SECTION:set('journalGagChance', state.journalGagChance)
 end
 
-local function updateCurse(delta)
-    initStorageIfMissing()
+-- ============================================================
+-- Main update
+-- ============================================================
 
-    local wornHours = CURSE_SECTION:get('wornHours')
-    local stage = CURSE_SECTION:get('stage')
-
-    if isAmuletEquipped() then
-        wornHours = wornHours + (delta / 3600)
-        stage = computeStage(wornHours)
-    elseif wornHours > 0 then
-        wornHours = math.max(0, wornHours - ((delta / 3600) * 0.08))
-        if wornHours <= 0 then
-            stage = 0
+local function updateStages(player, state, dt)
+    if isAmuletEquipped(player) then
+        state.wornSeconds = state.wornSeconds + dt
+        local newStage = computeStageFromWornSeconds(state.wornSeconds)
+        if newStage ~= state.stage then
+            state.stage = newStage
+            if newStage == 1 then
+                showMessage(player, 'The amulet feels warm. Almost friendly.')
+            elseif newStage == 2 then
+                showMessage(player, 'The amulet’s warmth curdles into something wrong.')
+            elseif newStage == 3 then
+                showMessage(player, 'The amulet no longer pretends.')
+            end
+        end
+    else
+        state.wornSeconds = math.max(0, state.wornSeconds - dt * 0.5)
+        if state.wornSeconds <= 0 then
+            state.stage = 0
         end
     end
-
-    CURSE_SECTION:set('wornHours', wornHours)
-    CURSE_SECTION:set('stage', stage)
 end
 
-local function processBadLuck(delta)
-    local player = core.players[1]
-    if player == nil then
-        return
-    end
+local function processBadLuck(player, state)
+    if not state.enabled then return end
 
-    local luck = currentLuck()
-    local stage = CURSE_SECTION:get('stage') or 0
+    local luck = getLuckCurrent(player)
+    local stage = state.stage
 
-    if luck >= 55 and stage < 2 then
-        return
-    end
+    -- Not cursed + not low-luck -> no incident system running.
+    if stage == 0 and luck >= 55 then return end
 
-    state.timer = state.timer + delta
-    if state.timer < state.nextIncident then
-        return
-    end
+    if state.simTime < state.graceUntil then return end
+    if state.simTime < state.nextRoll then return end
 
-    state.timer = 0
-    state.nextIncident = rollInterval(luck, stage)
-
-    local gameTime = core.getSimulationTime()
-    if gameTime < state.graceUntil then
-        return
-    end
+    local interval = rollIntervalSeconds(luck, stage)
+    local jitter = 0.70 + (math.random() * 0.60) -- 0.70..1.30
+    state.nextRoll = state.simTime + interval * jitter
 
     local bucket = chooseBucket(luck, stage)
-    local card = pickCard(bucket)
+    local pool = filterByBucket(bucket)
+    local card = pickRandom(pool)
 
-    if card.payload.kind == 'delay_bad' then
-        state.graceUntil = gameTime + (card.payload.seconds or 90)
+    applyLocalPayload(card, state, state.simTime)
+    triggerIncident(player, card)
+end
+
+-- ============================================================
+-- Event handlers
+-- ============================================================
+
+local function onUiModeChanged(player, state, data)
+    -- Journal gag: triggered when the journal opens.
+    -- Uses UiModeChanged which is sent by the engine to the player. (Events#UiModeChanged)
+    if data and data.newMode == 'Journal' then
+        local chance = state.journalGagChance
+        if state.stage >= 2 then
+            chance = clamp(chance + 0.08, 0, 1)
+        end
+        if math.random() < chance then
+            showMessage(player, 'Your journal entry smudges itself. Rude.')
+        end
     end
-
-    triggerIncident(card)
 end
 
 return {
     engineHandlers = {
-        onUpdate = function(delta)
-            updateCurse(delta)
-            processBadLuck(delta)
+        onUpdate = function(dt)
+            local player = self.object
+            local state = loadState()
+
+            dt = dt or 0
+            state.simTime = state.simTime + dt
+
+            updateStages(player, state, dt)
+            processBadLuck(player, state)
+
+            saveState(state)
+        end,
+    },
+    eventHandlers = {
+        UiModeChanged = function(data)
+            local player = self.object
+            local state = loadState()
+            onUiModeChanged(player, state, data)
+            saveState(state)
         end,
     },
 }
