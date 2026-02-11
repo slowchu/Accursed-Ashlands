@@ -1,210 +1,227 @@
 local core = require('openmw.core')
-local storage = require('openmw.storage')
-local nearby = require('openmw.nearby')
-local interfaces = require('openmw.interfaces')
 local types = require('openmw.types')
+local world = require('openmw.world')
+local util = require('openmw.util')
+local I = require('openmw.interfaces')
 
-local function firstPlayer()
-    return core.players[1]
+-- Global script:
+-- receives incident payloads from the player script and performs actions that
+-- require global context (inventory stack splitting, teleporting dropped items, crimes, etc.)
+
+local Actor = types.Actor
+
+-- Map string names (used in incident payloads) to OpenMW "types.*" modules.
+local ITEM_TYPE_BY_NAME = {
+    Potion = types.Potion,
+    Miscellaneous = types.Miscellaneous,
+    Weapon = types.Weapon,
+    Armor = types.Armor,
+    Book = types.Book,
+    Ingredient = types.Ingredient,
+    Light = types.Light,
+    Apparatus = types.Apparatus,
+    Lockpick = types.Lockpick,
+    Probe = types.Probe,
+    Repair = types.Repair,
+}
+
+local OFFENSE_BY_NAME = {
+    Assault = types.OFFENSE_TYPE_IDS.Assault,
+    Murder = types.OFFENSE_TYPE_IDS.Murder,
+    Pickpocket = types.OFFENSE_TYPE_IDS.Pickpocket,
+    SleepingInOwnedBed = types.OFFENSE_TYPE_IDS.SleepingInOwnedBed,
+    Theft = types.OFFENSE_TYPE_IDS.Theft,
+    Trespassing = types.OFFENSE_TYPE_IDS.Trespassing,
+}
+
+local function randomDropPositionAround(player)
+    -- Drop near the player with a small random offset.
+    local dx = math.random(-120, 120)
+    local dy = math.random(-120, 120)
+    local dz = 20
+    return player.position + util.vector3(dx, dy, dz)
 end
 
-local function modifyDynamic(actor, stat, delta)
-    if delta == nil or delta == 0 then
+local function showMessage(player, msg)
+    player:sendEvent('ShowMessage', { message = msg })
+end
+
+local function safeSplit(stack, amount)
+    local ok, result = pcall(function()
+        return stack:split(amount)
+    end)
+    if ok then return result end
+    return nil
+end
+
+local function safeTeleport(obj, cell, pos)
+    local ok = pcall(function()
+        obj:teleport(cell, pos)
+    end)
+    return ok
+end
+
+local function dropGold(player, amount)
+    amount = amount or 0
+    if amount <= 0 then return end
+
+    local inv = Actor.inventory(player)
+    local total = inv:countOf('gold_001')
+    if total <= 0 then return end
+
+    amount = math.min(amount, total)
+
+    local goldStack = inv:find('gold_001')
+    if not goldStack then return end
+
+    -- split/teleport are global-only. (documented restriction)
+    local dropped = safeSplit(goldStack, amount)
+    if not dropped then
+        dropped = safeSplit(goldStack, 1)
+    end
+    if not dropped then return end
+
+    safeTeleport(dropped, player.cell, randomDropPositionAround(player))
+end
+
+local function dropRandomItem(player, itemTypeName, amount)
+    amount = amount or 1
+    if amount <= 0 then return end
+
+    local typeMod = ITEM_TYPE_BY_NAME[itemTypeName]
+    if not typeMod then
+        showMessage(player, ('[AccursedAshlands] Unknown itemType "%s"'):format(tostring(itemTypeName)))
         return
     end
-    local dyn = types.Actor.stats.dynamic[stat](actor)
-    if dyn == nil then
+
+    local inv = Actor.inventory(player)
+    local candidates = {}
+
+    -- Inventory:getAll(type) is the supported way to enumerate inventory objects.
+    for _, obj in ipairs(inv:getAll(typeMod)) do
+        -- Don't drop equipped items.
+        if not Actor.hasEquipped(player, obj) then
+            candidates[#candidates + 1] = obj
+        end
+    end
+
+    if #candidates == 0 then return end
+
+    local picked = candidates[math.random(1, #candidates)]
+    if not picked then return end
+
+    local dropped = picked
+
+    -- Best effort: split stacks when asked. If split fails, fall back to teleporting the whole object.
+    if amount > 1 then
+        dropped = safeSplit(picked, amount) or picked
+    else
+        dropped = safeSplit(picked, 1) or picked
+    end
+
+    safeTeleport(dropped, player.cell, randomDropPositionAround(player))
+end
+
+local function unequipWeapon(player)
+    local item = Actor.getEquipment(player, Actor.EQUIPMENT_SLOT.CarriedRight)
+    if item then
+        -- Unequip event supports {item=item}. (Events#Unequip)
+        player:sendEvent('Unequip', { item = item })
+    end
+end
+
+local function breakInvisibility(player)
+    player:sendEvent('BreakInvisibility')
+end
+
+local function damageRandomEquippedItem(player, conditionDelta)
+    conditionDelta = conditionDelta or 0
+    if conditionDelta == 0 then return end
+
+    local equipped = Actor.getEquipment(player) -- table slot -> item
+    local candidates = {}
+
+    for _, item in pairs(equipped) do
+        if item and (types.Weapon.objectIsInstance(item) or types.Armor.objectIsInstance(item)) then
+            candidates[#candidates + 1] = item
+        end
+    end
+
+    if #candidates == 0 then return end
+    local picked = candidates[math.random(1, #candidates)]
+    if not picked then return end
+
+    core.sendGlobalEvent('ModifyItemCondition', { actor = player, item = picked, amount = conditionDelta })
+end
+
+local function commitCrime(player, offenseName)
+    local offenseId = OFFENSE_BY_NAME[offenseName]
+    if not offenseId then
+        showMessage(player, ('[AccursedAshlands] Unknown offense "%s"'):format(tostring(offenseName)))
         return
     end
-    dyn.current = dyn.current + delta
-end
 
-local function applyStatPayload(player, payload)
-    modifyDynamic(player, 'health', payload.health)
-    modifyDynamic(player, 'fatigue', payload.fatigue)
-    modifyDynamic(player, 'magicka', payload.magicka)
-end
+    -- Pick a nearby NPC as "victim" to make it feel contextual.
+    local victim = nil
+    local bestDist2 = math.huge
 
-local function applyItemConditionChange(item, amount)
-    if not item then
-        return
-    end
-    if types.Item and types.Item.modifyCondition then
-        types.Item.modifyCondition(item, amount)
-        return
-    end
-    core.sendGlobalEvent('ModifyItemCondition', { item = item, amount = amount })
-end
-
-local function equippedItem(player, slotName)
-    local slot = types.Actor.inventorySlots(player)[slotName]
-    if slot == nil then
-        return nil
-    end
-    return types.Actor.getEquipment(player, slot)
-end
-
-local function randomEquippedArmor(player)
-    local chosen = {}
-    for slotName, slot in pairs(types.Actor.inventorySlots(player)) do
-        if slotName ~= 'CarriedRight' and slotName ~= 'CarriedLeft' then
-            local item = types.Actor.getEquipment(player, slot)
-            if item and item.type == types.Armor then
-                table.insert(chosen, item)
+    for _, actor in ipairs(world.activeActors) do
+        if actor ~= player and actor.type == types.NPC then
+            local d = actor.position - player.position
+            local dist2 = d:length2()
+            if dist2 < bestDist2 then
+                bestDist2 = dist2
+                victim = actor
             end
         end
     end
-    if #chosen == 0 then
-        return nil
-    end
-    return chosen[math.random(1, #chosen)]
+
+    I.Crimes.commitCrime(player, {
+        type = offenseId,
+        victim = victim,
+        victimAware = true,
+    })
 end
 
-local function unequipSlot(player, slotName)
-    local slot = types.Actor.inventorySlots(player)[slotName]
-    if slot == nil then
+local function applyStatPayload(player, payload)
+    if payload.health and payload.health ~= 0 then
+        player:sendEvent('ModifyStat', { name = 'health', amount = payload.health })
+    end
+    if payload.magicka and payload.magicka ~= 0 then
+        player:sendEvent('ModifyStat', { name = 'magicka', amount = payload.magicka })
+    end
+    if payload.fatigue and payload.fatigue ~= 0 then
+        player:sendEvent('ModifyStat', { name = 'fatigue', amount = payload.fatigue })
+    end
+end
+
+local function applyPayload(player, payload)
+    if not payload or not payload.kind then return end
+
+    if payload.kind == 'message' then
         return
-    end
-    types.Actor.unequip(player, slot)
-end
-
-local function randomInventoryItem(player, predicate)
-    local inventory = types.Actor.inventory(player)
-    if inventory == nil then
-        return nil
-    end
-
-    local candidates = {}
-    for _, stack in pairs(inventory:stacks()) do
-        local object = stack.object
-        if object and (predicate == nil or predicate(object, stack)) then
-            table.insert(candidates, stack)
-        end
-    end
-
-    if #candidates == 0 then
-        return nil
-    end
-    return candidates[math.random(1, #candidates)]
-end
-
-local function dropStackNearPlayer(player, stack, count)
-    local toDrop = stack
-    if count and count > 0 and stack.count > count and stack.split then
-        toDrop = stack:split(count)
-    end
-    local pos = player.position + player.rotation:forward() * 40
-    toDrop.object:teleport(player.cell, pos)
-end
-
-local function nearbyNpcs(radius)
-    local found = {}
-    for _, actor in pairs(nearby.actors) do
-        if actor.type == types.NPC and actor.position:distance(firstPlayer().position) <= radius then
-            table.insert(found, actor)
-        end
-    end
-    return found
-end
-
-local function applyCrime(kind, player)
-    if not interfaces.Crimes then
-        return
-    end
-
-    local section = storage.playerSection('AccursedAshlandsCurse')
-    if section:get('crimeEnabled') == false then
-        return
-    end
-
-    if kind == 'trespass' then
-        interfaces.Crimes.commitCrime(player, {
-            type = interfaces.Crimes.OFFENSE_TYPE_IDS.Trespassing,
-            victimAware = true,
-        })
-    elseif kind == 'theft' then
-        interfaces.Crimes.commitCrime(player, {
-            type = interfaces.Crimes.OFFENSE_TYPE_IDS.Theft,
-            value = 5,
-            victimAware = true,
-        })
-    end
-end
-
-local function applyPayload(payload)
-    local player = firstPlayer()
-    if not player or not payload then
-        return
-    end
-
-    local kind = payload.kind
-    if kind == 'message' then
-        return
-    elseif kind == 'stat' then
+    elseif payload.kind == 'stat' then
         applyStatPayload(player, payload)
-    elseif kind == 'break_invisibility' then
-        core.sendGlobalEvent('BreakInvisibility', { actor = player })
-    elseif kind == 'unequip' then
-        unequipSlot(player, payload.slot)
-    elseif kind == 'repair_weapon' then
-        applyItemConditionChange(equippedItem(player, 'CarriedRight'), payload.amount or 10)
-    elseif kind == 'repair_armor' then
-        applyItemConditionChange(randomEquippedArmor(player), payload.amount or 10)
-    elseif kind == 'condition_chip' then
-        local item = equippedItem(player, 'CarriedRight') or randomEquippedArmor(player)
-        applyItemConditionChange(item, payload.amount or -20)
-    elseif kind == 'weapon_hit' then
-        applyItemConditionChange(equippedItem(player, 'CarriedRight'), payload.amount or -50)
-    elseif kind == 'shield_hit' then
-        applyItemConditionChange(equippedItem(player, 'CarriedLeft'), payload.amount or -50)
-    elseif kind == 'weapon_break' then
-        applyItemConditionChange(equippedItem(player, 'CarriedRight'), -120)
-        unequipSlot(player, 'CarriedRight')
-    elseif kind == 'drop_gold' then
-        local stack = randomInventoryItem(player, function(object)
-            return object.recordId and object.recordId:lower() == 'gold_001'
-        end)
-        if stack then
-            dropStackNearPlayer(player, stack, payload.amount or 10)
-        end
-    elseif kind == 'accidental_read' then
-        local stack = randomInventoryItem(player, function(object)
-            return object.type == types.Book
-        end)
-        if stack then
-            core.sendGlobalEvent('UseItem', { object = stack.object, actor = player, force = true })
-        end
-    elseif kind == 'accidental_torch' then
-        local stack = randomInventoryItem(player, function(object)
-            return object.type == types.Light
-        end)
-        if stack then
-            core.sendGlobalEvent('UseItem', { object = stack.object, actor = player, force = true })
-        end
-    elseif kind == 'wrong_potion' then
-        local stack = randomInventoryItem(player, function(object)
-            return object.type == types.Potion
-        end)
-        if stack then
-            core.sendGlobalEvent('UseItem', { object = stack.object, actor = player, force = true })
-        end
-    elseif kind == 'npc_disposition' then
-        local npcs = nearbyNpcs(700)
-        for i = 1, math.min(payload.count or 1, #npcs) do
-            types.NPC.modifyBaseDisposition(npcs[i], player, payload.amount or -5)
-        end
-    elseif kind == 'crime' then
-        applyCrime(payload.crime, player)
+    elseif payload.kind == 'drop_gold' then
+        dropGold(player, payload.amount)
+    elseif payload.kind == 'drop_item' then
+        dropRandomItem(player, payload.itemType or 'Miscellaneous', payload.amount or 1)
+    elseif payload.kind == 'unequip_weapon' then
+        unequipWeapon(player)
+    elseif payload.kind == 'break_invisibility' then
+        breakInvisibility(player)
+    elseif payload.kind == 'damage_equipment' then
+        damageRandomEquippedItem(player, payload.condition)
+    elseif payload.kind == 'crime' then
+        commitCrime(player, payload.type or 'Trespassing')
     end
 end
 
 return {
     eventHandlers = {
-        AA_BadLuck_ApplyIncident = function(eventData)
-            if not eventData or not eventData.payload then
-                return
-            end
-            applyPayload(eventData.payload)
+        AA_BadLuck_ApplyIncident = function(data)
+            if not data or not data.player or not data.payload then return end
+            applyPayload(data.player, data.payload)
         end,
     },
 }
