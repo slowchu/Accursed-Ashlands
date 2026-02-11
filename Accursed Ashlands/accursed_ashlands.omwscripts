@@ -1,0 +1,3 @@
+GLOBAL = "ashlands.global"
+PLAYER = "ashlands.player"
+MENU = "ashlands.menu"
